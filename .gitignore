@@ -1,0 +1,5 @@
+.env
+cookies.json
+captures/
+.crawler.lock
+.DS_Store
