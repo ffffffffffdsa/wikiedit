@@ -1,4 +1,4 @@
-// upload는 디시 칭찬 갤러리 글 하나(또는 여러 개)를 직접 캡처해서 위키에 문학으로 올리고 목록에 추가한다.
+// upload는 디시 갤러리 글 하나(또는 여러 개)를 직접 캡처해서 위키에 문학으로 올리고 목록에 추가한다.
 // 크롤러가 캡처를 포기한 글을 나중에 올릴 때 쓴다.
 //
 //	go run ./cmd/upload -id 196104
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 )
 
 func main() {
+	gallery := flag.String("gall", dcinside.Gallery, "갤러리 id (compliment, detrip)")
 	ids := flag.String("id", "", "글 번호 (쉼표로 여러 개)")
 	plus := flag.Bool("plus", false, "문학플로 올리기 (기본: 칭갤문학)")
 	dir := flag.String("dir", "captures", "캡처 저장 폴더")
@@ -51,7 +53,7 @@ func main() {
 	if err := w.Login(os.Getenv("WIKI_EMAIL"), os.Getenv("WIKI_PW"), wiki.StdinPIN); err != nil {
 		log.Fatal(err)
 	}
-	fc := dcinside.New(dcinside.BaseURL, dcinside.Gallery, true)
+	fc := dcinside.New(dcinside.BaseURL, *gallery, true)
 
 	for _, s := range strings.Split(*ids, ",") {
 		id, err := strconv.Atoi(strings.TrimSpace(s))
@@ -75,7 +77,7 @@ func upload(w *wiki.Client, fc *dcinside.Client, id int, plus bool, dir string) 
 	}
 	log.Printf("#%d [%s] %s (%s)", p.ID, p.Tab, p.Title, p.Date)
 
-	files, err := fc.Capture(ctx, id, dir)
+	files, err := fc.Capture(ctx, id, filepath.Join(dir, fc.Gallery))
 	if err != nil {
 		return fmt.Errorf("캡처: %w", err)
 	}

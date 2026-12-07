@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -63,41 +64,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	fc := dcinside.New(dcinside.BaseURL, dcinside.Gallery, true)
-
-	// 감시할 곳: 문학 탭 전체 (+ 문학플: 전체 탭에서 제목에 litPlusKeywords 중 하나가 들어간 글)
-	sources := []source{
-		{
-			name: "문학",
-			head: dcinside.HeadLit,
-			opts: func(p dcinside.Post) wiki.LiteratureOptions {
-				return wiki.LiteratureOptions{
-					Category: fmt.Sprintf("칭갤문학/%d년", p.Time().Year()),
-					Date:     p.Time(),
-				}
-			},
-			addToList: w.AddToLiteratureList, // 칭갤문학/2026년/11월
-		},
-		// 문학플 수집: 지금은 꺼둠. 다시 켜려면 아래 블록의 주석을 해제
-		// {
-		// 	name: "문학플",
-		// 	head: dcinside.HeadAll,
-		// 	match: func(p dcinside.Post) bool {
-		// 		return p.Tab != "문학" && containsAny(p.Title, litPlusKeywords)
-		// 	},
-		// 	opts: func(p dcinside.Post) wiki.LiteratureOptions {
-		// 		return wiki.LiteratureOptions{
-		// 			Category:     "문학플",
-		// 			FileCategory: "문학플",
-		// 			Date:         p.Time(),
-		// 		}
-		// 	},
-		// 	addToList: w.AddToLitPlusList, // 문학플/2026년
-		// },
-	}
+	sources := literatureSources(w)
 	var (
 		mu   sync.Mutex
-		seen = map[int]bool{}
+		seen = map[string]bool{}
 		wg   sync.WaitGroup
 		sem  = make(chan struct{}, 3) // 동시에 띄울 크롬 최대 3개
 		// 업로드 순서 사슬: 캡처는 동시에 하지만, 위키 업로드는 발견한 순서(오래된 글부터)대로
@@ -119,7 +89,7 @@ func main() {
 		for try := 0; ; try++ {
 			sem <- struct{}{}
 			cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-			files, err = fc.Capture(cctx, p.ID, *dir)
+			files, err = src.client.Capture(cctx, p.ID, filepath.Join(*dir, src.client.Gallery))
 			cancel()
 			<-sem
 			if err == nil || ctx.Err() != nil || try == len(backoff) {
@@ -133,7 +103,7 @@ func main() {
 		}
 		<-prev // 앞 글의 업로드가 끝날 때까지 대기 (순서 유지)
 		if err != nil {
-			log.Printf("캡처 포기 #%d %s: %v (go run ./cmd/upload -id %d 로 직접 올릴 수 있음)", p.ID, p.Title, err, p.ID)
+			log.Printf("[%s] 캡처 포기 #%d %s: %v (go run ./cmd/upload -gall %s -id %d 로 직접 올릴 수 있음)", src.name, p.ID, p.Title, err, src.client.Gallery, p.ID)
 			// 문서는 못 만들어도 목록에는 제목을 올려둔다 (나중에 cmd/upload로 같은 이름의 문서를 만들면 링크가 살아남)
 			doc := src.opts(p).Prefix + wiki.CleanTitle(p.Title)
 			list, lerr := src.addToList(doc, p.Time())
@@ -184,7 +154,7 @@ func main() {
 		}
 		pctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		posts, err := fc.Since(pctx, src.head, from)
+		posts, err := src.client.Since(pctx, src.head, from)
 		if err != nil {
 			log.Printf("[%s] 목록 조회 실패: %v", src.name, err)
 			return
@@ -203,8 +173,9 @@ func main() {
 				continue
 			}
 			mu.Lock()
-			isNew := !seen[p.ID]
-			seen[p.ID] = true
+			key := src.client.ViewURL(p.ID)
+			isNew := !seen[key]
+			seen[key] = true
 			mu.Unlock()
 			if isNew {
 				log.Printf("[%s] 새 글 #%d [%s] %s (%s)", src.name, p.ID, p.Tab, p.Title, p.Date)
@@ -239,10 +210,11 @@ func main() {
 
 // source는 감시할 목록 하나와, 그 글을 위키에 올리는 방식이다.
 type source struct {
-	name  string
-	head  int                      // 말머리 (dcinside.HeadLit 등)
-	match func(dcinside.Post) bool // nil이면 말머리의 모든 글
-	opts  func(dcinside.Post) wiki.LiteratureOptions
+	name   string
+	client *dcinside.Client
+	head   int                      // 말머리 (dcinside.HeadLit 등)
+	match  func(dcinside.Post) bool // nil이면 말머리의 모든 글
+	opts   func(dcinside.Post) wiki.LiteratureOptions
 	// 월별/연도별 목록에 추가 (목록 문서 이름 반환)
 	addToList func(doc string, t time.Time, summary ...string) (string, error)
 }
@@ -263,4 +235,51 @@ func closedChan() chan struct{} {
 	c := make(chan struct{})
 	close(c)
 	return c
+}
+
+// literatureSources는 두 갤러리의 문학탭을 같은 위키 목록으로 수집한다.
+func literatureSources(w *wiki.Client) []source {
+	return []source{
+		{
+			name:   "칭찬 문학",
+			client: dcinside.New(dcinside.BaseURL, dcinside.Gallery, true),
+			head:   dcinside.HeadLit,
+			opts: func(p dcinside.Post) wiki.LiteratureOptions {
+				return wiki.LiteratureOptions{
+					Category: fmt.Sprintf("칭갤문학/%d년", p.Time().Year()),
+					Date:     p.Time(),
+				}
+			},
+			addToList: w.AddToLiteratureList, // 칭갤문학/2026년/11월
+		},
+		{
+			name:   "비극사 문학",
+			client: dcinside.New(dcinside.BaseURL, dcinside.DetripGallery, true),
+			head:   dcinside.DetripHeadLit,
+			opts: func(p dcinside.Post) wiki.LiteratureOptions {
+				return wiki.LiteratureOptions{
+					Category: fmt.Sprintf("칭갤문학/%d년", p.Time().Year()),
+					Date:     p.Time(),
+				}
+			},
+			addToList: w.AddToLiteratureList,
+		},
+		// 문학플 수집: 지금은 꺼둠. 다시 켜려면 아래 블록의 주석을 해제
+		// {
+		// 	name: "문학플",
+		// 	client: dcinside.New(dcinside.BaseURL, dcinside.Gallery, true),
+		// 	head: dcinside.HeadAll,
+		// 	match: func(p dcinside.Post) bool {
+		// 		return p.Tab != "문학" && containsAny(p.Title, litPlusKeywords)
+		// 	},
+		// 	opts: func(p dcinside.Post) wiki.LiteratureOptions {
+		// 		return wiki.LiteratureOptions{
+		// 			Category:     "문학플",
+		// 			FileCategory: "문학플",
+		// 			Date:         p.Time(),
+		// 		}
+		// 	},
+		// 	addToList: w.AddToLitPlusList, // 문학플/2026년
+		// },
+	}
 }

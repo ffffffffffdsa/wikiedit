@@ -4,9 +4,13 @@ package dcinside
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +26,12 @@ const (
 	Gallery = "compliment"
 	HeadAll = 0  // 말머리 없이 전체
 	HeadLit = 60 // 문학
+)
+
+// 비극사 갤러리의 문학 말머리 번호.
+const (
+	DetripGallery = "detrip"
+	DetripHeadLit = 20
 )
 
 // KST는 사이트 날짜 기준 시간대.
@@ -118,7 +128,38 @@ func (c *Client) Get(ctx context.Context, id int) (Post, error) {
 	}, nil
 }
 
+// fetch는 Go HTTP 전송이 끊어질 때 별도 TLS 구현을 쓰는 curl로 GET을 재시도한다.
+// HTTP 오류 응답(404 등)과 취소된 요청은 재시도하지 않는다.
 func (c *Client) fetch(ctx context.Context, u string) (*goquery.Document, error) {
+	d, err := c.fetchHTTP(ctx, u)
+	if err == nil || ctx.Err() != nil {
+		return d, err
+	}
+	var networkErr net.Error
+	if !errors.As(err, &networkErr) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	fallbackCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(fallbackCtx, "curl",
+		"--silent", "--show-error", "--fail", "--location",
+		"--connect-timeout", "5", "--max-time", "20",
+		"--user-agent", userAgent, "--referer", c.Base+"/", "--url", u)
+	body, fallbackErr := cmd.Output()
+	if fallbackErr != nil {
+		if fallbackCtx.Err() != nil {
+			fallbackErr = fallbackCtx.Err()
+		}
+		return nil, fmt.Errorf("HTTP 요청 실패: %w; curl 대체 조회 실패: %v", err, fallbackErr)
+	}
+	d, fallbackErr = goquery.NewDocumentFromReader(strings.NewReader(string(body)))
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("curl 응답 읽기 실패: %w", fallbackErr)
+	}
+	return d, nil
+}
+
+func (c *Client) fetchHTTP(ctx context.Context, u string) (*goquery.Document, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err
