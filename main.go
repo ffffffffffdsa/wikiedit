@@ -15,7 +15,7 @@ import (
 
 	"github.com/joho/godotenv"
 
-	"wikiedit/fangall"
+	"wikiedit/dcinside"
 	"wikiedit/wiki"
 )
 
@@ -24,10 +24,10 @@ func main() {
 	dir := flag.String("dir", "captures", "캡처 저장 폴더")
 	flag.Parse()
 
-	minDate := time.Now().In(fangall.KST).Truncate(time.Minute)
+	minDate := time.Now().In(dcinside.KST).Truncate(time.Minute)
 	if *since != "" {
 		var err error
-		if minDate, err = time.ParseInLocation(fangall.DateLayout, *since, fangall.KST); err != nil {
+		if minDate, err = time.ParseInLocation(dcinside.DateLayout, *since, dcinside.KST); err != nil {
 			log.Fatalf("since 형식 오류: %v", err)
 		}
 	}
@@ -63,18 +63,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	fangallURL := os.Getenv("FANGALL_URL")
-	if fangallURL == "" {
-		log.Fatal(".env에 FANGALL_URL이 없습니다")
-	}
-	fc := fangall.New(fangallURL)
+	fc := dcinside.New(dcinside.BaseURL, dcinside.Gallery, true)
 
 	// 감시할 곳: 문학 탭 전체 (+ 문학플: 전체 탭에서 제목에 litPlusKeywords 중 하나가 들어간 글)
 	sources := []source{
 		{
 			name: "문학",
-			tab:  fangall.TabLit,
-			opts: func(p fangall.Post) wiki.LiteratureOptions {
+			head: dcinside.HeadLit,
+			opts: func(p dcinside.Post) wiki.LiteratureOptions {
 				return wiki.LiteratureOptions{
 					Category: fmt.Sprintf("칭갤문학/%d년", p.Time().Year()),
 					Date:     p.Time(),
@@ -85,11 +81,11 @@ func main() {
 		// 문학플 수집: 지금은 꺼둠. 다시 켜려면 아래 블록의 주석을 해제
 		// {
 		// 	name: "문학플",
-		// 	tab:  fangall.TabAll,
-		// 	match: func(p fangall.Post) bool {
-		// 		return p.Tab != fangall.TabLit && containsAny(p.Title, litPlusKeywords)
+		// 	head: dcinside.HeadAll,
+		// 	match: func(p dcinside.Post) bool {
+		// 		return p.Tab != "문학" && containsAny(p.Title, litPlusKeywords)
 		// 	},
-		// 	opts: func(p fangall.Post) wiki.LiteratureOptions {
+		// 	opts: func(p dcinside.Post) wiki.LiteratureOptions {
 		// 		return wiki.LiteratureOptions{
 		// 			Category:     "문학플",
 		// 			FileCategory: "문학플",
@@ -100,15 +96,20 @@ func main() {
 		// },
 	}
 	var (
-		mu       sync.Mutex
-		seen     = map[int]bool{}
-		wg       sync.WaitGroup
-		sem      = make(chan struct{}, 3) // 동시에 띄울 크롬 최대 3개
-		uploadMu sync.Mutex               // 위키 업로드는 한 번에 하나씩 (파일명 중복 방지)
+		mu   sync.Mutex
+		seen = map[int]bool{}
+		wg   sync.WaitGroup
+		sem  = make(chan struct{}, 3) // 동시에 띄울 크롬 최대 3개
+		// 업로드 순서 사슬: 캡처는 동시에 하지만, 위키 업로드는 발견한 순서(오래된 글부터)대로
+		// 하나씩 한다. 글마다 앞 글의 done 채널이 닫힐 때까지 기다렸다가 올리고, 끝나면 자기 것을 닫는다.
+		// 한 번에 하나씩만 올리므로 파일명이 겹칠 일도 없다. poll에서만 바꾼다.
+		lastDone = closedChan()
 	)
 
-	process := func(src source, p fangall.Post) {
+	// process는 글 하나를 캡처하고, prev(앞 글의 업로드)가 끝나길 기다렸다가 위키에 올린 뒤 done을 닫는다.
+	process := func(src source, p dcinside.Post, prev <-chan struct{}, done chan<- struct{}) {
 		defer wg.Done()
+		defer close(done)
 
 		// 1. 캡처. 사이트가 불안정할 때가 있어서 실패하면 10초, 30초, 1분, 2분 뒤에 다시 시도
 		//    (최대 5번). 그래도 안 되면 포기하고, 나중에 cmd/upload로 직접 올린다.
@@ -130,13 +131,12 @@ func main() {
 			case <-time.After(backoff[try]):
 			}
 		}
+		<-prev // 앞 글의 업로드가 끝날 때까지 대기 (순서 유지)
 		if err != nil {
 			log.Printf("캡처 포기 #%d %s: %v (go run ./cmd/upload -id %d 로 직접 올릴 수 있음)", p.ID, p.Title, err, p.ID)
 			// 문서는 못 만들어도 목록에는 제목을 올려둔다 (나중에 cmd/upload로 같은 이름의 문서를 만들면 링크가 살아남)
 			doc := src.opts(p).Prefix + wiki.CleanTitle(p.Title)
-			uploadMu.Lock()
 			list, lerr := src.addToList(doc, p.Time())
-			uploadMu.Unlock()
 			if lerr != nil {
 				log.Printf("목록(%s) 추가 실패 #%d: %v", list, p.ID, lerr)
 			} else {
@@ -147,7 +147,6 @@ func main() {
 		log.Printf("저장 #%d %s → %v", p.ID, p.Title, files)
 
 		// 2. 위키 업로드 (중복 업로드를 막기 위해 실패해도 재시도하지 않음)
-		uploadMu.Lock()
 		doc, uploaded, err := w.UploadLiterature(p.Title, files, src.opts(p))
 		if err == nil {
 			// 3. 월별 목록에 추가
@@ -158,7 +157,6 @@ func main() {
 				log.Printf("목록 추가 #%d → %s", p.ID, list)
 			}
 		}
-		uploadMu.Unlock()
 		switch {
 		case errors.Is(err, wiki.ErrExists):
 			log.Printf("건너뜀 #%d: 위키에 이미 있음 (%v)", p.ID, err)
@@ -186,7 +184,7 @@ func main() {
 		}
 		pctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		posts, err := fc.Since(pctx, src.tab, from)
+		posts, err := fc.Since(pctx, src.head, from)
 		if err != nil {
 			log.Printf("[%s] 목록 조회 실패: %v", src.name, err)
 			return
@@ -210,8 +208,10 @@ func main() {
 			mu.Unlock()
 			if isNew {
 				log.Printf("[%s] 새 글 #%d [%s] %s (%s)", src.name, p.ID, p.Tab, p.Title, p.Date)
+				done := make(chan struct{})
 				wg.Add(1)
-				go process(src, p)
+				go process(src, p, lastDone, done)
+				lastDone = done
 			}
 		}
 	}
@@ -220,7 +220,7 @@ func main() {
 	for _, src := range sources {
 		names = append(names, src.name)
 	}
-	log.Printf("%s 이후 글 폴링 시작 (수집: %v, 10초 간격)", minDate.Format(fangall.DateLayout), names)
+	log.Printf("%s 이후 글 폴링 시작 (수집: %v, 10초 간격)", minDate.Format(dcinside.DateLayout), names)
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -240,9 +240,9 @@ func main() {
 // source는 감시할 목록 하나와, 그 글을 위키에 올리는 방식이다.
 type source struct {
 	name  string
-	tab   string
-	match func(fangall.Post) bool // nil이면 탭의 모든 글
-	opts  func(fangall.Post) wiki.LiteratureOptions
+	head  int                      // 말머리 (dcinside.HeadLit 등)
+	match func(dcinside.Post) bool // nil이면 말머리의 모든 글
+	opts  func(dcinside.Post) wiki.LiteratureOptions
 	// 월별/연도별 목록에 추가 (목록 문서 이름 반환)
 	addToList func(doc string, t time.Time, summary ...string) (string, error)
 }
@@ -257,4 +257,10 @@ func containsAny(s string, words []string) bool {
 		}
 	}
 	return false
+}
+
+func closedChan() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
 }

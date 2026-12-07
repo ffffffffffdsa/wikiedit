@@ -1,4 +1,4 @@
-// upload는 팬갤 아카이브 글 하나(또는 여러 개)를 직접 캡처해서 위키에 문학으로 올리고 목록에 추가한다.
+// upload는 디시 칭찬 갤러리 글 하나(또는 여러 개)를 직접 캡처해서 위키에 문학으로 올리고 목록에 추가한다.
 // 크롤러가 캡처를 포기한 글을 나중에 올릴 때 쓴다.
 //
 //	go run ./cmd/upload -id 196104
@@ -18,7 +18,7 @@ import (
 
 	"github.com/joho/godotenv"
 
-	"wikiedit/fangall"
+	"wikiedit/dcinside"
 	"wikiedit/wiki"
 )
 
@@ -51,11 +51,7 @@ func main() {
 	if err := w.Login(os.Getenv("WIKI_EMAIL"), os.Getenv("WIKI_PW"), wiki.StdinPIN); err != nil {
 		log.Fatal(err)
 	}
-	fangallURL := os.Getenv("FANGALL_URL")
-	if fangallURL == "" {
-		log.Fatal(".env에 FANGALL_URL이 없습니다")
-	}
-	fc := fangall.New(fangallURL)
+	fc := dcinside.New(dcinside.BaseURL, dcinside.Gallery, true)
 
 	for _, s := range strings.Split(*ids, ",") {
 		id, err := strconv.Atoi(strings.TrimSpace(s))
@@ -69,7 +65,7 @@ func main() {
 	}
 }
 
-func upload(w *wiki.Client, fc *fangall.Client, id int, plus bool, dir string) error {
+func upload(w *wiki.Client, fc *dcinside.Client, id int, plus bool, dir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 

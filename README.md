@@ -1,6 +1,6 @@
 # wikiedit
 
-팬갤 문학 탭을 10초마다 확인해서, 새 글이 올라오면 캡처한 뒤 위키에 문서로 올리고 월별 목록(`칭갤문학/2026년/11월` 등)에 추가하는 크롤러입니다.
+디시인사이드 칭찬 갤러리 문학 탭을 10초마다 확인해서, 새 글이 올라오면 캡처한 뒤 위키에 문서로 올리고 월별 목록(`칭갤문학/2026년/11월` 등)에 추가하는 크롤러입니다.
 
 ## 준비
 
@@ -10,7 +10,6 @@
 
 ```
 WIKI_URL=위키 주소 (https://...)
-FANGALL_URL=팬갤 아카이브 주소 (https://...)
 WIKI_EMAIL=위키 계정 이메일
 WIKI_PW=위키 비밀번호
 WIKI_API_TOKEN=API 토큰 (없어도 됩니다)
@@ -39,6 +38,14 @@ go run . -dir captures                # 캡처 저장 폴더 (기본값: capture
 go run ./cmd/upload -id 196104
 go run ./cmd/upload -id 196104,196105    # 여러 개
 go run ./cmd/upload -id 196104 -plus     # 문학플로 올리기
+```
+
+목록이나 캡처만 따로 확인할 때는 `cmd/dclist`를 씁니다.
+
+```sh
+go run ./cmd/dclist                            # 문학 탭 1페이지 목록
+go run ./cmd/dclist -since "2026.12.01 00:00"  # 이 시각 이후 글 전부
+go run ./cmd/dclist -capture 236533            # 글 하나 캡처 (captures/에 저장)
 ```
 
 ## 문학플 수집
