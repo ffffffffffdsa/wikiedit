@@ -16,6 +16,7 @@ import (
 
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 )
 
@@ -82,6 +83,7 @@ func (c *Client) Capture(ctx context.Context, id int, dir string) ([]string, err
 	if err := prepareMedia(bctx); err != nil {
 		return nil, fmt.Errorf("dcinside: 글 %d 미디어 준비 실패: %w", id, err)
 	}
+	waitCommentImages(bctx)
 
 	var r struct{ X, Y, W, H float64 } // CSS px
 	if err := chromedp.Run(bctx,
@@ -134,6 +136,38 @@ func (c *Client) Capture(ctx context.Context, id int, dir string) ([]string, err
 	return paths, nil
 }
 
+// waitCommentImages는 댓글의 디시콘 이미지가 로딩·디코딩될 때까지 최대 20초 기다린다.
+// 큰 GIF는 로딩이 끝나도 화면 밖에서 빈칸으로 찍힐 수 있어, decode()까지 기다린 뒤 canvas로 고정한다.
+// 본문과 달리 댓글 이미지는 못 불러와도 캡처를 실패로 치지 않는다 (빈칸으로 남음).
+func waitCommentImages(bctx context.Context) {
+	var done bool
+	_ = chromedp.Run(bctx, chromedp.Evaluate(waitCommentImagesJS, &done,
+		func(p *runtime.EvaluateParams) *runtime.EvaluateParams { return p.WithAwaitPromise(true) },
+	))
+}
+
+const waitCommentImagesJS = `(async () => {
+  const imgs = [...document.querySelectorAll("#comment_box img")].filter(i => i.getClientRects().length);
+  const ready = i => new Promise(res => {
+    const go = () => i.decode().then(res, res);
+    if (i.complete && i.naturalWidth) go(); else { i.addEventListener("load", go, {once: true}); i.addEventListener("error", res, {once: true}); }
+  });
+  await Promise.race([Promise.all(imgs.map(ready)), new Promise(r => setTimeout(r, 20000))]);
+  // 움직이는 GIF는 화면 밖에 있으면 스크린샷에 안 그려질 때가 있어 정지 그림(canvas)으로 바꿔 고정한다
+  for (const i of imgs) {
+    if (!i.complete || !i.naturalWidth) continue;
+    const b = i.getBoundingClientRect();
+    const c = document.createElement("canvas");
+    c.width = Math.round(b.width * devicePixelRatio);
+    c.height = Math.round(b.height * devicePixelRatio);
+    c.className = i.className;
+    c.style.cssText = "width:" + b.width + "px;height:" + b.height + "px;vertical-align:" + getComputedStyle(i).verticalAlign;
+    try { c.getContext("2d").drawImage(i, 0, 0, c.width, c.height); i.replaceWith(c); } catch (e) {}
+  }
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return true;
+})()`
+
 // Chrome에는 기존에 사용하던 15,000px 이하로 요청한다.
 // 큰 스크린샷에서 본문이 반복되는 현상을 피하면서 저장 장수는 줄인다.
 const captureTileHeight = 15000
@@ -177,7 +211,8 @@ func fileTitle(title string) string {
 	return strings.Join(strings.Fields(title), "_")
 }
 
-// prepareJS는 제목 영역(.gallview-tit-box), 조회·추천 줄, 본문(.thum-txt)만 남기고 나머지를 숨긴다.
+// prepareJS는 제목 영역(.gallview-tit-box), 조회·추천 줄, 본문(.thum-txt), 개념글 추천 버튼(.reco-area),
+// 댓글 목록(#comment_box)만 남기고 나머지를 숨긴다.
 // 요소를 옮기지 않고 숨기기만 해서 사이트 CSS가 그대로 적용된다.
 // 제목(말머리 뺀 것)은 .tit의 data-cap-title에 넣어 둔다.
 const prepareJS = `(() => {
@@ -185,9 +220,12 @@ const prepareJS = `(() => {
     document.querySelector(".gallview-tit-box"),
     document.querySelector(".gall-thum-btm .ginfo2"),
     document.querySelector(".thum-txt"),
+    document.querySelector(".reco-area"),   // 개념글 추천 버튼 (추천 수, 고정닉 추천 수)
+    document.querySelector("#comment_box"), // 댓글 목록 (첫 페이지)
   ];
   if (!keep[0] || !keep[2]) return false;
   const kept = keep.filter(Boolean);
+  kept.forEach(k => { k.dataset.capKeep = "1"; });
   const path = new Set();
   for (const k of kept) for (let e = k; e && e !== document.documentElement; e = e.parentElement) path.add(e);
   const hide = e => e.style.setProperty("display", "none", "important");
@@ -200,7 +238,12 @@ const prepareJS = `(() => {
   const st = document.createElement("style");
   // 광고: 본문 끝의 파워플레이스(.adv-groupin, #ppSlot, .ppl), 파워링크(.power-lst), 카카오·텍스트 광고
   st.textContent = ".btn-scrap, .btn-imgcomment, .img-comment, .imgwrap > .num, .tip_box2, .thum-txt [class*=adrop], .thum-txt [id*=adrop], .thum-txt iframe, " +
-    ".adv-group, .adv-groupin, #ppSlot, .ppl, .ppl-layer, .power-lst, .kakao_ad_area, .text_ad, [id^=kakao_backup_slot], [id^=ad_middle] { display: none !important; }";
+    ".adv-group, .adv-groupin, #ppSlot, .ppl, .ppl-layer, .power-lst, .kakao_ad_area, .text_ad, [id^=kakao_backup_slot], [id^=ad_middle], " +
+    // 추천 영역의 보안코드 칸·펌/공유/스크랩/신고 줄, 댓글의 새로고침·정렬·삭제 버튼과 아래쪽 바
+    ".reco-area .capcha-code-box, .reco-area .reco-icon-box, #comment_box .sp-reload, #comment_box .all-comment-tit .rt, " +
+    "#comment_box .comment-del, #comment_box .update-re, #comment_box .blockCommentId, " +
+    // 댓글 사이에 끼워 넣는 "념글돌이" 추천글 위젯
+    "#comment_box li:has(> .dori-box) { display: none !important; }";
   document.head.append(st);
   // 고정(fixed/sticky) 헤더·버튼이 캡처에 겹치지 않게
   for (const e of document.querySelectorAll("body *")) {
@@ -213,13 +256,21 @@ const prepareJS = `(() => {
     t.querySelectorAll("span").forEach(s => s.remove());
     tit.dataset.capTitle = t.textContent.trim().replace(/^\[[^\]]+\]\s*/, "");
   }
+  // 댓글 디시콘은 로딩 그림에 실제 주소를 data-gif로 넣어 둔다. 바로 불러오게 바꾼다.
+  document.querySelectorAll("#comment_box img").forEach(i => {
+    const real = i.dataset.gif || (i.dataset.original && !/loading/.test(i.dataset.original) ? i.dataset.original : "");
+    if (real && i.getAttribute("src") !== real) i.setAttribute("src", real);
+    i.classList.remove("lazy");
+    i.loading = "eager";
+  });
   document.documentElement.style.background = document.body.style.background = "#fff";
   return true;
 })()`
 
-// rectJS는 제목 영역부터 본문 끝까지의 페이지 좌표(CSS px)를 돌려준다. 폭은 화면 전체.
+// rectJS는 제목 영역부터 댓글 목록 끝까지의 페이지 좌표(CSS px)를 돌려준다. 폭은 화면 전체.
 const rectJS = `(() => {
   const a = document.querySelector(".gallview-tit-box").getBoundingClientRect();
-  const b = document.querySelector(".thum-txt").getBoundingClientRect();
-  return { X: 0, Y: Math.max(0, a.top + scrollY), W: document.documentElement.clientWidth, H: b.bottom - a.top + 16 };
+  // 남긴 요소(본문, 추천 버튼, 댓글) 중 가장 아래 끝까지
+  const bottom = Math.max(...[...document.querySelectorAll("[data-cap-keep]")].map(e => e.getBoundingClientRect().bottom));
+  return { X: 0, Y: Math.max(0, a.top + scrollY), W: document.documentElement.clientWidth, H: bottom - a.top + 16 };
 })()`
