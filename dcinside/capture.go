@@ -1,9 +1,13 @@
 package dcinside
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
 	"math"
 	"os"
 	"path/filepath"
@@ -26,7 +30,7 @@ const (
 )
 
 // PartHeight는 캡처 한 장의 최대 높이(이미지 px). 이보다 긴 글은 _part01, _part02 …로 나눈다.
-const PartHeight = 15000
+const PartHeight = 30000
 
 const mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
@@ -75,22 +79,8 @@ func (c *Client) Capture(ctx context.Context, id int, dir string) ([]string, err
 		return nil, fmt.Errorf("dcinside: 글 %d 본문을 찾지 못함 (삭제됐거나 성인 인증 글일 수 있음)", id)
 	}
 
-	// 본문 이미지가 모두 로드될 때까지 (최대 30초)
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		var pending int
-		if err := chromedp.Run(bctx, chromedp.Evaluate(
-			`[...document.querySelectorAll(".thum-txt img")].filter(i => !i.complete).length`, &pending)); err != nil {
-			return nil, err
-		}
-		if pending == 0 || time.Now().After(deadline) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
+	if err := prepareMedia(bctx); err != nil {
+		return nil, fmt.Errorf("dcinside: 글 %d 미디어 준비 실패: %w", id, err)
 	}
 
 	var r struct{ X, Y, W, H float64 } // CSS px
@@ -105,23 +95,32 @@ func (c *Client) Capture(ctx context.Context, id int, dir string) ([]string, err
 	}
 
 	base := fileTitle(title) + fmt.Sprintf("_아카이브_%d", id)
-	part := float64(PartHeight) / mobileScale // 한 장의 높이 (CSS px)
-	n := int(math.Ceil(r.H / part))
+	// 저장 이미지 높이와 Chrome에 한 번에 요청하는 높이를 구분한다.
+	totalHeight := int(math.Ceil(r.H * mobileScale))
+	n := (totalHeight + PartHeight - 1) / PartHeight
 	var paths []string
 	for i := 0; i < n; i++ {
-		h := math.Min(part, r.H-float64(i)*part)
-		var buf []byte
-		if err := chromedp.Run(bctx, chromedp.ActionFunc(func(ctx context.Context) error {
-			var err error
-			buf, err = page.CaptureScreenshot().
-				WithFormat(page.CaptureScreenshotFormatPng).
-				WithCaptureBeyondViewport(true).
-				WithClip(&page.Viewport{X: 0, Y: r.Y + float64(i)*part, Width: float64(ImageWidth) / mobileScale, Height: h, Scale: 1}).
-				Do(ctx)
-			return err
-		})); err != nil {
+		height := min(PartHeight, totalHeight-i*PartHeight)
+		buf, err := stitchCapture(height, func(offset, tileHeight int) ([]byte, error) {
+			var tile []byte
+			err := chromedp.Run(bctx, chromedp.ActionFunc(func(ctx context.Context) error {
+				var err error
+				tile, err = page.CaptureScreenshot().
+					WithFormat(page.CaptureScreenshotFormatPng).
+					WithCaptureBeyondViewport(true).
+					WithClip(&page.Viewport{
+						X: 0, Y: r.Y + float64(i*PartHeight+offset)/mobileScale,
+						Width:  float64(ImageWidth) / mobileScale,
+						Height: float64(tileHeight) / mobileScale, Scale: 1,
+					}).Do(ctx)
+				return err
+			}))
+			return tile, err
+		})
+		if err != nil {
 			return paths, fmt.Errorf("dcinside: 스크린샷 실패: %w", err)
 		}
+
 		name := base
 		if n > 1 {
 			name += fmt.Sprintf("_part%02d", i+1)
@@ -133,6 +132,38 @@ func (c *Client) Capture(ctx context.Context, id int, dir string) ([]string, err
 		paths = append(paths, path)
 	}
 	return paths, nil
+}
+
+// Chrome에는 기존에 사용하던 15,000px 이하로 요청한다.
+// 큰 스크린샷에서 본문이 반복되는 현상을 피하면서 저장 장수는 줄인다.
+const captureTileHeight = 15000
+
+func stitchCapture(height int, capture func(offset, height int) ([]byte, error)) ([]byte, error) {
+	if height <= 0 {
+		return nil, errors.New("캡처 높이가 0 이하")
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, ImageWidth, height))
+	for offset := 0; offset < height; offset += captureTileHeight {
+		tileHeight := min(captureTileHeight, height-offset)
+		data, err := capture(offset, tileHeight)
+		if err != nil {
+			return nil, err
+		}
+		tile, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("캡처 PNG 읽기 실패: %w", err)
+		}
+		if tile.Bounds().Dx() != ImageWidth || tile.Bounds().Dy() != tileHeight {
+			return nil, fmt.Errorf("캡처 크기 불일치: %v (예상 %dx%d)", tile.Bounds().Size(), ImageWidth, tileHeight)
+		}
+		draw.Draw(dst, image.Rect(0, offset, ImageWidth, offset+tileHeight), tile, tile.Bounds().Min, draw.Src)
+	}
+	var out bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := encoder.Encode(&out, dst); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // fileTitle은 제목을 파일 이름용으로 바꾼다: 공백은 _, 파일 이름에 못 쓰는 문자는 뺀다.
@@ -167,15 +198,10 @@ const prepareJS = `(() => {
   // 스크랩 버튼, 이미지 위 "댓글" 버튼·이미지 댓글 창·번호표·안내 말풍선, 본문 안 광고.
   // 이것들은 페이지 스크립트가 나중에 붙이므로 요소를 숨기는 대신 CSS 규칙으로 막는다.
   const st = document.createElement("style");
-  st.textContent = ".btn-scrap, .btn-imgcomment, .img-comment, .imgwrap > .num, .tip_box2, .thum-txt [class*=adrop], .thum-txt [id*=adrop], .thum-txt iframe { display: none !important; }";
+  // 광고: 본문 끝의 파워플레이스(.adv-groupin, #ppSlot, .ppl), 파워링크(.power-lst), 카카오·텍스트 광고
+  st.textContent = ".btn-scrap, .btn-imgcomment, .img-comment, .imgwrap > .num, .tip_box2, .thum-txt [class*=adrop], .thum-txt [id*=adrop], .thum-txt iframe, " +
+    ".adv-group, .adv-groupin, #ppSlot, .ppl, .ppl-layer, .power-lst, .kakao_ad_area, .text_ad, [id^=kakao_backup_slot], [id^=ad_middle] { display: none !important; }";
   document.head.append(st);
-  // 화면 밖 이미지는 로딩 gif로 두고 data-original에 진짜 주소를 넣어 둔다(lazy load). 바로 불러오게 바꾼다.
-  document.querySelectorAll(".thum-txt img").forEach(i => {
-    const real = i.dataset.original || i.dataset.src;
-    if (real && i.src !== real) i.src = real;
-    i.classList.remove("lazy");
-    i.loading = "eager";
-  });
   // 고정(fixed/sticky) 헤더·버튼이 캡처에 겹치지 않게
   for (const e of document.querySelectorAll("body *")) {
     const p = getComputedStyle(e).position;
